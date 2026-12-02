@@ -10,6 +10,12 @@
 //!   hold `:`, KWin's list separator);
 //! - a drop-in for every user's `plasma-kwin_wayland.service` sets
 //!   `KWIN_DRM_DEVICES` to it;
+//! - the same drop-in gives KWin Mesa's EGL alone
+//!   (`__EGL_VENDOR_LIBRARY_FILENAMES`) unless the desktop GPU runs on
+//!   NVIDIA's driver: KWin asks EGL for its devices, libglvnd passes the
+//!   question to every vendor library installed, and NVIDIA's answers by
+//!   opening `/dev/nvidiactl` and `/dev/nvidia0`, which then stay open in
+//!   KWin for as long as it runs;
 //! - a Vulkan loader settings file gives `/usr/bin/kwin_wayland` only the
 //!   desktop GPU's Vulkan driver: `kwin_wayland` has `cap_sys_nice`, so the
 //!   loader ignores `VK_*` variables in it. A driver both GPUs share cannot
@@ -32,6 +38,8 @@ const UDEV_RULE: &str = "/etc/udev/rules.d/61-gse-desktop-card.rules";
 const KWIN_DROP_IN: &str = "/etc/systemd/user/plasma-kwin_wayland.service.d/gse-desktop-gpu.conf";
 const LOADER_SETTINGS: &str = "/etc/vulkan/loader_settings.d/vk_loader_settings.json";
 const KMSCON: &str = "/etc/kmscon/kmscon.conf";
+/// Mesa's EGL, as libglvnd finds it.
+const MESA_EGL: &str = "/usr/share/glvnd/egl_vendor.d/50_mesa.json";
 /// The lines gse adds to kmscon's config; uninstall removes exactly these.
 const KMSCON_LINES: &str =
     "# Added by gse-service: only the boot GPU, so sandboxes can take the others.\ngpus=primary\n";
@@ -82,13 +90,20 @@ pub fn files(root: &Root) -> Option<Files> {
          SUBSYSTEM==\"drm\", KERNEL==\"card[0-9]*\", KERNELS==\"{}\", SYMLINK+=\"dri/gse-desktop-card\"\n",
         display.address
     );
-    let kwin_drop_in =
+    let driver = display.driver.as_deref().unwrap_or_default();
+    let mut kwin_drop_in =
         "# Written by gse-service: KWin uses only the GPU that drives the desktop,\n\
          # so sandboxes can take the others while it runs.\n\
          [Service]\n\
          Environment=KWIN_DRM_DEVICES=/dev/dri/gse-desktop-card\n"
             .to_owned();
-    let driver = display.driver.as_deref().unwrap_or_default();
+    if driver != "nvidia" && root.exists(MESA_EGL) {
+        kwin_drop_in = format!(
+            "{kwin_drop_in}# Mesa's EGL alone: NVIDIA's opens its graphics card in every program \
+             that asks\n# EGL for its devices, and keeps it open.\n\
+             Environment=__EGL_VENDOR_LIBRARY_FILENAMES={MESA_EGL}\n"
+        );
+    }
     let shared = others.iter().any(|g| {
         let other = g.display().driver.as_deref().unwrap_or_default();
         icd_files(other)
@@ -226,10 +241,26 @@ mod tests {
                 .kwin_drop_in
                 .contains("KWIN_DRM_DEVICES=/dev/dri/gse-desktop-card")
         );
+        assert!(
+            !files
+                .kwin_drop_in
+                .contains("__EGL_VENDOR_LIBRARY_FILENAMES")
+        );
         let settings = files.loader_settings.unwrap();
         assert!(settings.contains("intel_icd.x86_64.json"));
         assert!(written_by_gse(&settings));
         assert!(files.kmscon);
+    }
+
+    #[test]
+    fn kwin_on_another_driver_gets_mesas_egl_alone() {
+        let (_dir, root) = gse_host::pci::fixture::dev_pc();
+        fs::create_dir_all(root.path("/usr/share/glvnd/egl_vendor.d")).unwrap();
+        fs::write(root.path(MESA_EGL), "{}").unwrap();
+        let files = files(&root).unwrap();
+        assert!(files.kwin_drop_in.ends_with(
+            "Environment=__EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json\n"
+        ));
     }
 
     #[test]

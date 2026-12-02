@@ -72,6 +72,14 @@ on the desktop GPU, from the next login:
   node by PCI address (`/etc/udev/rules.d/61-gse-desktop-card.rules`):
   `cardN` numbers follow probe order, and by-path names contain `:`, KWin's
   list separator.
+- `__EGL_VENDOR_LIBRARY_FILENAMES` naming Mesa's EGL alone, in the same
+  drop-in, unless the desktop GPU runs on NVIDIA's driver. KWin asks EGL
+  for its devices (`eglQueryDevicesEXT`), libglvnd passes the question to
+  every vendor library installed, and NVIDIA's answers by opening
+  `/dev/nvidiactl` and `/dev/nvidia0`, which stay open for as long as the
+  program runs. Measured with a GBM client on the Arc beside the 3070 on
+  NVIDIA's driver: it holds both nodes after the query, and neither with
+  the variable set.
 - A Vulkan loader settings file,
   `/etc/vulkan/loader_settings.d/vk_loader_settings.json`, that gives
   `/usr/bin/kwin_wayland` only the desktop GPU's Vulkan driver.

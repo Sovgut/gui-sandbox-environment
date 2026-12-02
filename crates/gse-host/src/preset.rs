@@ -307,8 +307,12 @@ impl Preset {
 
 /// The desktop's file manager runs a shortcut only once it is marked
 /// trusted, a GIO metadata attribute of `sandbox`'s; a throwaway session bus
-/// starts the metadata service, which needs no desktop.
-const TRUST_SHORTCUTS: &str = r#"runuser -u sandbox -- dbus-run-session -- sh -c \
+/// starts the metadata service, which needs no desktop. `dbus-run-session`
+/// belongs to `dbus-daemon`, which the image has only while some package
+/// of the set happens to need it, so the script installs it when it is
+/// missing.
+const TRUST_SHORTCUTS: &str = r#"command -v dbus-run-session > /dev/null || dnf -y install dbus-daemon
+runuser -u sandbox -- dbus-run-session -- sh -c \
     'for f in /home/sandbox/Desktop/*.desktop; do gio set -t string "$f" metadata::trust true; done'
 "#;
 

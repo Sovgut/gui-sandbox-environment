@@ -330,7 +330,7 @@ pub fn processes(name: &str) -> Result<Vec<GuestApp>> {
     found.context("no programs in the reply")
 }
 
-/// What `guest`'s Inbox and Outbox in the running sandbox `name` hold.
+/// What `guest`'s Inbox and Outbox in the sandbox `name` hold.
 pub fn files(name: &str) -> Result<GuestFiles> {
     let mut found = None;
     call(

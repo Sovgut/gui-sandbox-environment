@@ -1,11 +1,11 @@
 //! Moving files in and out of a sandbox from one dialog. Files and folders
-//! of this computer go into `guest`'s `~/Inbox` as they are; sent while the
-//! sandbox is stopped, they wait with the service for its next start.
-//! Everything in `guest`'s `~/Outbox` that passes the service's checks comes
-//! out as one zip archive in the received files folder of app settings;
-//! what the service took while a sandbox owned the screen comes out the
-//! same way after the run. The app writes the archive itself, as the user,
-//! and never opens what it holds.
+//! of this computer go into `guest`'s `~/Inbox` as they are, and everything
+//! in `guest`'s `~/Outbox` that passes the service's checks comes out as
+//! one zip archive in the received files folder of app settings. Both
+//! folders are on the sandbox's shared disk, so the dialog works the same
+//! while the sandbox is stopped: the service then reads and writes the
+//! disk itself, and the dialog also removes files from it. The app writes
+//! the archive itself, as the user, and never opens what it holds.
 
 use std::fs::{self, File};
 use std::io::{self, Write as _};
@@ -38,8 +38,7 @@ pub enum Moved {
         count: usize,
         refused: Vec<(String, String)>,
     },
-    /// That many files and folders went into the Inbox, or wait for the
-    /// next start.
+    /// That many files and folders went into the Inbox.
     Sent(usize),
     /// Taking files out failed, for this reason.
     TakeFailed(String),
@@ -362,39 +361,37 @@ fn outbox_list(listed: Listed, empty: &'static str) -> Option<gpui::Stateful<Div
     Some(list)
 }
 
-/// Which buffer of the host a file is in while its sandbox is stopped.
+/// Which folder of a stopped sandbox's shared disk a file is in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Buffer {
-    /// Waiting for the Inbox at the next start.
-    Waiting,
-    /// Taken out of the Outbox during a run, for the app to take.
-    Taken,
+enum Folder {
+    Inbox,
+    Outbox,
 }
 
 impl Home {
-    /// Removes `paths` from the host's `buffer` of `name`, then lists its
-    /// files again.
-    fn remove_buffered(
+    /// Removes `paths` from `folder` on the shared disk of the stopped
+    /// `name`, then lists its files again.
+    fn remove_files(
         &mut self,
         name: &str,
-        buffer: Buffer,
+        folder: Folder,
         paths: Vec<String>,
         cx: &mut Context<Self>,
     ) {
-        if paths.is_empty() || self.preview_skips("removing files from the buffer", cx) {
+        if paths.is_empty() || self.preview_skips("removing files from the shared disk", cx) {
             return;
         }
         let key = format!("{name}/files");
         self.busy.insert(key.clone(), "Removing files");
         cx.notify();
-        let (waiting, taken) = match buffer {
-            Buffer::Waiting => (paths, Vec::new()),
-            Buffer::Taken => (Vec::new(), paths),
+        let (inbox, outbox) = match folder {
+            Folder::Inbox => (paths, Vec::new()),
+            Folder::Outbox => (Vec::new(), paths),
         };
-        let request = Request::RemoveBuffered {
+        let request = Request::RemoveFiles {
             name: name.to_owned(),
-            waiting,
-            taken,
+            inbox,
+            outbox,
         };
         let name = name.to_owned();
         cx.spawn(async move |this, cx| {
@@ -414,18 +411,18 @@ impl Home {
         .detach();
     }
 
-    /// The files of `buffer` as a list, each with a button that removes it,
+    /// The files of `folder` as a list, each with a button that removes it,
     /// and one under the list that removes them all.
-    fn buffer_list(
+    fn removable_list(
         name: &str,
-        buffer: Buffer,
+        folder: Folder,
         files: &[GuestFile],
         busy: bool,
         cx: &mut Context<Self>,
     ) -> Div {
-        let tag = match buffer {
-            Buffer::Waiting => "waiting",
-            Buffer::Taken => "taken",
+        let tag = match folder {
+            Folder::Inbox => "inbox",
+            Folder::Outbox => "outbox",
         };
         let mut list = div()
             .id(gpui::SharedString::from(format!("{tag}-files")))
@@ -460,10 +457,10 @@ impl Home {
                         ui::small_icon_button(
                             gpui::SharedString::from(format!("remove-{tag}-{i}")),
                             Icon::Trash,
-                            "Remove it from the host",
+                            "Remove it from the sandbox",
                             Kind::Danger,
                             cx.listener(move |home, _, _, cx| {
-                                home.remove_buffered(&owner, buffer, vec![path.clone()], cx);
+                                home.remove_files(&owner, folder, vec![path.clone()], cx);
                             }),
                         )
                         .icon_size(12.)
@@ -484,7 +481,7 @@ impl Home {
                     Kind::Secondary,
                     !busy,
                     cx.listener(move |home, _, _, cx| {
-                        home.remove_buffered(&owner, buffer, all.clone(), cx);
+                        home.remove_files(&owner, folder, all.clone(), cx);
                     }),
                 )
                 .size(Size::Toolbar)
@@ -887,13 +884,7 @@ impl Home {
     }
 
     /// How the sending going on or just done goes.
-    fn send_outcome(
-        &self,
-        name: &str,
-        up: bool,
-        busy: Option<&str>,
-        cx: &mut Context<Self>,
-    ) -> Option<Div> {
+    fn send_outcome(&self, name: &str, busy: Option<&str>, cx: &mut Context<Self>) -> Option<Div> {
         if busy == Some(SENDING) {
             return Some(
                 self.flow_view(name, "cancel-send", cx)
@@ -905,11 +896,7 @@ impl Home {
                 let items = counted(*count, "item", "items");
                 Some(outcome(
                     Theme::good(),
-                    match (up, *count) {
-                        (true, _) => format!("{items} went into the Inbox."),
-                        (false, 1) => format!("{items} waits for the next start."),
-                        (false, _) => format!("{items} wait for the next start."),
-                    },
+                    format!("{items} went into the Inbox."),
                 ))
             }
             Some(Moved::SendFailed(e)) => Some(outcome(
@@ -946,38 +933,21 @@ impl Home {
             .gap_3()
             .child(section(
                 "Take out",
-                if up {
-                    (
-                        "What is in the sandbox's Outbox comes to ",
-                        &folder,
-                        " as one zip. Programs, scripts and archives stay inside.",
-                    )
-                } else {
-                    (
-                        "What its Outbox held while it ran on the whole screen was taken out \
-                         then, and comes to ",
-                        &folder,
-                        " as one zip. Programs, scripts and archives stayed inside.",
-                    )
-                },
+                (
+                    "What is in the sandbox's Outbox comes to ",
+                    &folder,
+                    " as one zip. Programs, scripts and archives stay inside.",
+                ),
             ))
             .children(match outbox {
-                Listed::Files(files) if !up && !files.is_empty() => Some(Self::buffer_list(
+                Listed::Files(files) if !up && !files.is_empty() => Some(Self::removable_list(
                     name,
-                    Buffer::Taken,
+                    Folder::Outbox,
                     files,
                     busy.is_some(),
                     cx,
                 )),
-                _ => outbox_list(
-                    outbox,
-                    if up {
-                        "The Outbox is empty."
-                    } else {
-                        "Nothing was taken out of it."
-                    },
-                )
-                .map(|list| div().child(list)),
+                _ => outbox_list(outbox, "The Outbox is empty.").map(|list| div().child(list)),
             })
             .child(
                 button(
@@ -1000,7 +970,7 @@ impl Home {
     }
 
     /// What the send part says of the Inbox under its drop zone: a line,
-    /// and while the sandbox is stopped the list of what waits, with its
+    /// and while the sandbox is stopped the list of what it holds, with its
     /// remove buttons.
     fn inbox_lines(
         name: &str,
@@ -1008,16 +978,11 @@ impl Home {
         (busy, up): (Option<&'static str>, bool),
         cx: &mut Context<Self>,
     ) -> (Option<Div>, Option<Div>) {
-        let place = if up {
-            "In the Inbox now"
-        } else {
-            "Waiting for the next start"
-        };
+        let place = "In the Inbox now";
         let now = match inbox {
             Listed::Loading => Some("Loading...".to_owned()),
             Listed::Failed => None,
-            Listed::Files([]) if up => Some("The Inbox is empty.".to_owned()),
-            Listed::Files([]) => Some("Nothing waits to go in.".to_owned()),
+            Listed::Files([]) => Some("The Inbox is empty.".to_owned()),
             Listed::Files(_) if !up => Some(format!("{place}:")),
             Listed::Files([one]) => Some(format!(
                 "{place}: {} \u{b7} {}",
@@ -1026,10 +991,10 @@ impl Home {
             )),
             Listed::Files(many) => Some(format!("{place}: {} items", many.len())),
         };
-        let waiting = match inbox {
-            Listed::Files(files) if !up && !files.is_empty() => Some(Self::buffer_list(
+        let held = match inbox {
+            Listed::Files(files) if !up && !files.is_empty() => Some(Self::removable_list(
                 name,
-                Buffer::Waiting,
+                Folder::Inbox,
                 files,
                 busy.is_some(),
                 cx,
@@ -1042,7 +1007,7 @@ impl Home {
                 .text_color(Theme::muted())
                 .child(now)
         });
-        (now, waiting)
+        (now, held)
     }
 
     fn send_section(
@@ -1053,7 +1018,7 @@ impl Home {
         cx: &mut Context<Self>,
     ) -> Div {
         let (send_files, send_folders) = (name.to_owned(), name.to_owned());
-        let (now, waiting) = Self::inbox_lines(name, inbox, (busy, up), cx);
+        let (now, held) = Self::inbox_lines(name, inbox, (busy, up), cx);
         div()
             .flex()
             .flex_col()
@@ -1065,8 +1030,8 @@ impl Home {
                         "Files and folders land in the sandbox's Inbox, where its programs open \
                          and run them."
                     } else {
-                        "Files and folders wait here and land in the sandbox's Inbox when it \
-                         next starts, where its programs open and run them."
+                        "Files and folders go straight onto the sandbox's disk for files: they \
+                         are in its Inbox when it starts, where its programs open and run them."
                     },
                     "",
                     "",
@@ -1120,8 +1085,8 @@ impl Home {
                     ),
             )
             .children(now)
-            .children(waiting)
-            .children(self.send_outcome(name, up, busy, cx))
+            .children(held)
+            .children(self.send_outcome(name, busy, cx))
     }
 
     /// Taking files out of `name` and sending files in: its Files tab, and

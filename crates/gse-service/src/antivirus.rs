@@ -438,7 +438,7 @@ fn ca_bundle() -> Option<PathBuf> {
 }
 
 /// The user and group ids of [`ACCOUNT`].
-fn account_ids() -> Result<(u32, u32)> {
+pub fn account_ids() -> Result<(u32, u32)> {
     let id = |flag: &str| -> Result<u32> {
         let output = Command::new("id")
             .args([flag, ACCOUNT])

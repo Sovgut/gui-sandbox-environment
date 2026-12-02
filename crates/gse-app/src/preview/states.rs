@@ -357,7 +357,7 @@ pub const STATES: &[State] = &[
     }),
     state(
         "sending",
-        "a stopped sandbox waiting for files sent in",
+        "files going into a stopped sandbox",
         |home, _| {
             home.busy
                 .insert(format!("{}/files", data::DEMO), crate::transfer::SENDING);

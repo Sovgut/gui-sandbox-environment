@@ -25,9 +25,9 @@
 mod agent;
 mod broker;
 mod display;
-mod incoming;
 mod launcher;
 mod screen;
+mod share;
 
 use std::path::PathBuf;
 
@@ -74,15 +74,11 @@ enum Cli {
     Screen,
     /// As root: answer the host on the agent's port.
     Agent,
-    /// As root, when the guest powers off: wait until the host took the
-    /// Outbox.
-    OutboxWait,
 }
 
 fn main() -> Result<()> {
     match Cli::parse() {
         Cli::Desktop => {
-            std::thread::spawn(incoming::watch);
             broker::spawn(LAUNCHER_SOCKET.as_ref(), &run_socket()?)?;
             display::serve(DISPLAY_SOCKET.as_ref())
         }
@@ -100,9 +96,5 @@ fn main() -> Result<()> {
         }
         Cli::Screen => screen::serve(),
         Cli::Agent => agent::serve(),
-        Cli::OutboxWait => {
-            incoming::wait_for_outbox();
-            Ok(())
-        }
     }
 }

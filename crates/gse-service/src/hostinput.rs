@@ -81,9 +81,9 @@ fn has_bit(bitmap: &str, bit: usize) -> bool {
     u64::from_str_radix(word, 16).is_ok_and(|w| w & (1 << (bit % 64)) != 0)
 }
 
-/// How long the service may take the Outbox once the user asked to leave
-/// before the environment stops anyway.
-const LEAVE_WITHIN: Duration = Duration::from_secs(120);
+/// How long the service may take to have the guest write its shared disk
+/// out once the user asked to leave, before the environment stops anyway.
+const LEAVE_WITHIN: Duration = Duration::from_secs(20);
 
 /// Watches `devices` until `done`. Once one of them delivers a key, a
 /// button or a motion (QEMU let go of them, so the user pressed both Ctrl

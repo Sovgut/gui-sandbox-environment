@@ -58,9 +58,9 @@ const SETTINGS_TEXT: &str = include_str!("../../../dist/gse/gse.toml");
 
 /// The Fedora packages that hold what the service runs: QEMU with the
 /// PulseAudio sound backend it plays through and the module that hands USB
-/// devices to a guest, the UEFI firmware, passt with its SELinux policy, and
-/// nftables.
-const PACKAGES: [&str; 8] = [
+/// devices to a guest, the UEFI firmware, passt with its SELinux policy,
+/// nftables, and the tools that work on a shared disk.
+const PACKAGES: [&str; 9] = [
     "qemu-system-x86-core",
     "qemu-img",
     "qemu-audio-pa",
@@ -69,13 +69,14 @@ const PACKAGES: [&str; 8] = [
     "passt",
     "passt-selinux",
     "nftables",
+    "e2fsprogs",
 ];
 /// Present on an rpm-ostree system (Fedora Atomic, Bazzite), where packages
 /// are layered onto the image rather than installed with dnf.
 const OSTREE_BOOTED: &str = "/run/ostree-booted";
 
 /// Programs the service runs that a machine may lack.
-const TOOLS: [&str; 4] = [QEMU, "qemu-img", PASST, "nft"];
+const TOOLS: [&str; 5] = [QEMU, "qemu-img", PASST, "nft", "debugfs"];
 /// Where systemd finds the programs a service runs.
 const SERVICE_PATH: [&str; 4] = ["/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin"];
 /// How long the service may take to answer once it restarted: it gives

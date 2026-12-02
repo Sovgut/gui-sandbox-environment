@@ -14,7 +14,7 @@ wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 gse-screen = { path = "../gse-screen", features = ["readback"] }
 gse-protocol = { path = "../gse-protocol" }
 base64 = "0.22"
-rustix = { version = "1", features = ["fs", "process"] }
+rustix = { version = "1", features = ["fs", "mount", "process"] }
 sha2 = "0.10"
 serde_json.workspace = true
 

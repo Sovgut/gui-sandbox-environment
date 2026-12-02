@@ -33,7 +33,10 @@ use serde::{Deserialize, Serialize};
 use tracing::{error, info, warn};
 
 use crate::agent::Agent;
-use crate::{antivirus, checks, fedora, gpu, image, mailbox, net, nocow, presets, storage, vm};
+use crate::share::Share;
+use crate::{
+    antivirus, checks, copy, fedora, gpu, image, net, nocow, presets, share, storage, take, vm,
+};
 
 /// The polkit action every client needs.
 pub const ACTION: &str = "io.github.sovgut.gse.manage";
@@ -525,11 +528,12 @@ impl Store {
         Ok(())
     }
 
-    /// Throws away everything written into `name`, its /home included; its
-    /// next start begins from its image again.
+    /// Throws away everything written into `name`, its /home and its
+    /// shared disk included; its next start begins from its image again.
     pub fn reset(&self, name: &str) -> Result<()> {
         self.renew_system(name)?;
         fs::remove_file(self.home_disk(name)).ok();
+        fs::remove_file(share::path(&self.dir(name))).ok();
         Ok(())
     }
 
@@ -800,12 +804,7 @@ struct Current {
     stop: Arc<AtomicBool>,
     /// Raised when the user asks to leave by the keyboard (one GPU).
     leave: Arc<AtomicBool>,
-    /// Whether the service takes the Outbox by itself now, so a leave
-    /// waits for its last round.
-    collecting: Arc<AtomicBool>,
     screen: ScreenAccess,
-    /// The carriers it started with, each with its disk's serial.
-    inbox_disks: Vec<(PathBuf, String)>,
 }
 
 /// The image build in progress, if any.
@@ -847,6 +846,12 @@ struct Shared {
     /// The sends in under way, by environment, each with the flag that
     /// stops it.
     sends: HashMap<String, Arc<AtomicBool>>,
+    /// The stopped environments whose shared disk the service works on;
+    /// none of them starts meanwhile.
+    disk_users: std::collections::HashSet<String>,
+    /// What the shared disk of a stopped environment held when it was last
+    /// listed, with the time its file was changed last then.
+    listings: HashMap<String, (std::time::SystemTime, gse_protocol::GuestFiles)>,
     /// A move of the data to another disk under way, with the flag that
     /// stops it; nothing starts or builds meanwhile.
     moving: Option<Arc<AtomicBool>>,
@@ -865,6 +870,19 @@ struct Send {
 impl Drop for Send {
     fn drop(&mut self) {
         self.service.lock().sends.remove(&self.name);
+    }
+}
+
+/// Work of the service on the shared disk of a stopped environment; it
+/// leaves the service's list when it ends.
+struct DiskUse {
+    service: Service,
+    name: String,
+}
+
+impl Drop for DiskUse {
+    fn drop(&mut self) {
+        self.service.lock().disk_users.remove(&self.name);
     }
 }
 
@@ -928,7 +946,7 @@ impl Service {
             }
             shared.moving = Some(Arc::clone(&stop));
         }
-        mailbox::yield_to_others();
+        copy::yield_to_others();
         let mut last: Option<Instant> = None;
         let moved = storage::move_to(
             &destination,
@@ -958,6 +976,51 @@ impl Service {
             name: name.to_owned(),
             flag,
         })
+    }
+
+    /// Claims the shared disk of `name`, which must be stopped, for the
+    /// service: one piece of work at a time, and no start meanwhile.
+    fn use_share(&self, name: &str) -> Result<DiskUse> {
+        let mut shared = self.lock();
+        if shared.current.as_ref().is_some_and(|c| c.name == name) {
+            bail!("'{name}' is running and has its shared disk to itself");
+        }
+        if !shared.disk_users.insert(name.to_owned()) {
+            bail!("the shared disk of '{name}' is busy with other files");
+        }
+        Ok(DiskUse {
+            service: self.clone(),
+            name: name.to_owned(),
+        })
+    }
+
+    /// What the Inbox and the Outbox of the stopped `name` hold on its
+    /// shared disk. The disk is read when its file changed since the last
+    /// listing; while it is busy, and while `name` starts, the last listing
+    /// stands.
+    fn shared_files(&self, name: &str) -> Result<gse_protocol::GuestFiles> {
+        let dir = self.environment_dir(name)?;
+        let changed = |dir: &Path| fs::metadata(share::path(dir)).and_then(|m| m.modified());
+        let Ok(before) = changed(&dir) else {
+            // No disk yet: the first start or the first send makes it.
+            return Ok(gse_protocol::GuestFiles::default());
+        };
+        let last = self.lock().listings.get(name).cloned();
+        if let Some((at, files)) = &last
+            && *at == before
+        {
+            return Ok(files.clone());
+        }
+        let Ok(_claim) = self.use_share(name) else {
+            return Ok(last.map(|(_, files)| files).unwrap_or_default());
+        };
+        let files = Share::open(&dir)?.files()?;
+        if let Ok(after) = changed(&dir) {
+            self.lock()
+                .listings
+                .insert(name.to_owned(), (after, files.clone()));
+        }
+        Ok(files)
     }
 
     /// Adds `text` to the journal of `name` and tells the watchers.
@@ -1096,7 +1159,7 @@ impl Service {
                     "{name}: making {} anew without copy-on-write",
                     disk.display()
                 );
-                mailbox::yield_to_others();
+                copy::yield_to_others();
                 let outcome = nocow::rewrite(&disk, &stop);
                 service.lock().disk_work = None;
                 match outcome {
@@ -1142,16 +1205,43 @@ impl Service {
         owner: u32,
         progress: Sender<Result<Stage, String>>,
     ) -> Result<()> {
-        // Files a service before carriers left waiting as plain files go in
-        // by disk as well; on btrfs the copy only shares their blocks.
+        // The guest keeps its Inbox and Outbox on the shared disk, so it
+        // starts with one; a disk that cannot be made or repaired is said
+        // and the sandbox starts without.
         if self.lock().current.is_none()
             && let Ok(dir) = self.environment_dir(name)
         {
-            match mailbox::pack_loose(&dir) {
-                Ok(0) => {}
-                Ok(count) => info!("{name}: {count} waiting file(s) packed to go in by disk"),
-                Err(e) => warn!("{name}: packing the waiting files: {e:#}"),
+            let prepared = self
+                .use_share(name)
+                .and_then(|_claim| Share::open(&dir).map(drop));
+            if let Err(e) = prepared {
+                warn!("{name}: its shared disk: {e:#}");
+                self.log(name, format!("Starting without the shared disk: {e:#}"));
             }
+            // A service before the shared disk kept files for a start and
+            // files taken during a run in the sandbox's folder. Nothing
+            // reads those; they go, and the journal says what went.
+            let kept = [
+                (dir.join("inbox-waiting"), "sent in for a start"),
+                (dir.join("outbox-taken"), "taken out during a run"),
+            ];
+            for (path, what) in kept {
+                let removed = if path.is_dir() {
+                    fs::remove_dir_all(&path)
+                } else {
+                    fs::remove_file(&path)
+                };
+                if removed.is_ok() {
+                    self.log(
+                        name,
+                        format!(
+                            "Files {what} before this version were dropped: the Inbox and \
+                             the Outbox are on the shared disk"
+                        ),
+                    );
+                }
+            }
+            fs::remove_file(dir.join("outbox-taken.index")).ok();
         }
         let (launch, stop, root) = {
             let mut shared = self.lock();
@@ -1164,6 +1254,10 @@ impl Service {
             if let Some(build) = &shared.build {
                 bail!("the image '{}' is building", build.preset);
             }
+            if shared.disk_users.contains(name) {
+                bail!("files are still being moved on the shared disk of '{name}'");
+            }
+            shared.listings.remove(name);
             shared.store.ensure_disk(name)?;
             let settings = shared.store.settings(name, &shared.config.settings());
             let gpu: PciAddress = settings
@@ -1171,15 +1265,13 @@ impl Service {
                 .parse()
                 .with_context(|| format!("'{}' is not a PCI address", settings.gpu))?;
             let leave = Arc::new(AtomicBool::new(false));
-            let inbox_disks: Vec<PathBuf> = mailbox::carriers(&shared.store.dir(name))
-                .into_iter()
-                .take(gse_protocol::carrier::MAX_DISKS)
-                .collect();
+            let share_disk =
+                Some(share::path(&shared.store.dir(name))).filter(|disk| disk.exists());
             let launch = vm::Launch {
                 name: name.to_owned(),
                 disk: shared.store.disk(name),
                 read_only_disks: Vec::new(),
-                inbox_disks: inbox_disks.clone(),
+                share_disk,
                 devices: settings.devices.clone(),
                 gpu,
                 memory_mib: shared.config.memory_mib,
@@ -1205,20 +1297,14 @@ impl Service {
                 owner,
                 stop: Arc::clone(&stop),
                 leave: Arc::clone(&leave),
-                collecting: Arc::new(AtomicBool::new(false)),
                 screen: ScreenAccess {
                     memory: launch.screen_memory(),
                     input: launch.input_socket(),
                 },
-                inbox_disks: inbox_disks
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, path)| (path, format!("{}{i}", gse_protocol::carrier::SERIAL)))
-                    .collect(),
             });
             (launch, stop, shared.root.clone())
         };
-        self.stop_on_early_leave(name);
+        self.stop_on_leave(name);
 
         self.log(
             name,
@@ -1264,9 +1350,6 @@ impl Service {
                     });
                     if stage != Stage::Preparing {
                         service.log(&name, stage_entry(stage));
-                    }
-                    if stage == Stage::Ready {
-                        service.tend_mailbox(&name, single);
                     }
                 },
                 false,
@@ -1585,13 +1668,20 @@ impl Service {
         report_build(BASE_IMAGE, &rx, out)
     }
 
-    /// Stops the running environment at once, if `peer` owns it.
+    /// Stops the running environment, if `peer` owns it: at once, but for
+    /// the moment its guest gets to write its shared disk out.
     fn stop(&self, peer: Peer) -> Result<()> {
+        let running = {
+            let shared = self.lock();
+            let current = shared.current.as_ref().context("nothing is running")?;
+            if current.owner != peer.uid && peer.uid != 0 {
+                bail!("'{}' belongs to another user", current.name);
+            }
+            current.name.clone()
+        };
+        self.sync_guest(&running);
         let mut shared = self.lock();
         let current = shared.current.as_mut().context("nothing is running")?;
-        if current.owner != peer.uid && peer.uid != 0 {
-            bail!("'{}' belongs to another user", current.name);
-        }
         current.stop.store(true, Ordering::SeqCst);
         current.stage = Stage::Stopping;
         let name = current.name.clone();
@@ -1647,10 +1737,33 @@ impl Service {
         Ok(shared.store.dir(name))
     }
 
-    /// Stops `name` at once when the user asks to leave before the service
-    /// takes its Outbox by itself (before its desktop is up, or with two
-    /// GPUs), where no last round waits.
-    fn stop_on_early_leave(&self, name: &str) {
+    /// Has the guest of `name` write out what its shared disk still holds
+    /// in memory, so stopping it right after loses none of it. The guest
+    /// gets a few seconds and no say: an agent that is busy, slow or gone
+    /// is not waited for.
+    fn sync_guest(&self, name: &str) {
+        if !self.is_up(name) {
+            return;
+        }
+        let slot = Arc::clone(&self.lock().agent);
+        // A send in through the agent holds it; the stop does not wait.
+        let Ok(mut slot) = slot.try_lock() else {
+            return;
+        };
+        if slot.is_none() {
+            *slot = Agent::connect(&vm::agent_socket(name)).ok();
+        }
+        if let Some(agent) = slot.as_mut()
+            && let Err(e) = agent.sync()
+        {
+            warn!("{name}: writing its shared disk out: {e:#}");
+            *slot = None;
+        }
+    }
+
+    /// Stops `name` when the user asks to leave by the keyboard (one GPU),
+    /// once its guest wrote its shared disk out.
+    fn stop_on_leave(&self, name: &str) {
         let service = self.clone();
         let name = name.to_owned();
         thread::spawn(move || {
@@ -1660,108 +1773,25 @@ impl Service {
                     .current
                     .as_ref()
                     .filter(|c| c.name == name)
-                    .map(|c| {
-                        (
-                            Arc::clone(&c.stop),
-                            c.leave.load(Ordering::SeqCst),
-                            c.collecting.load(Ordering::SeqCst),
-                        )
-                    });
+                    .map(|c| (Arc::clone(&c.stop), c.leave.load(Ordering::SeqCst)));
                 match flags {
-                    Some((stop, true, false)) => {
+                    Some((stop, true)) => {
+                        service.sync_guest(&name);
                         stop.store(true, Ordering::SeqCst);
                         return;
                     }
-                    Some((_, false, _)) => thread::sleep(Duration::from_millis(200)),
-                    None | Some((_, true, true)) => return,
-                }
-            }
-        });
-    }
-
-    /// Once `name` is up: what waits for its Inbox goes in, and on a single
-    /// GPU, where the app is gone while it runs, its Outbox is taken into
-    /// the spool every [`mailbox::COLLECT_EVERY`] until it stops.
-    fn tend_mailbox(&self, name: &str, single: bool) {
-        let service = self.clone();
-        let name = name.to_owned();
-        thread::spawn(move || {
-            let Ok(dir) = service.environment_dir(&name) else {
-                return;
-            };
-            if !mailbox::waiting(&dir).is_empty() {
-                let attached = service
-                    .lock()
-                    .current
-                    .as_ref()
-                    .filter(|c| c.name == name)
-                    .map(|c| c.inbox_disks.clone())
-                    .unwrap_or_default();
-                match service.with_agent(&name, |agent| mailbox::deliver(&dir, agent, &attached)) {
-                    Ok(delivered) => {
-                        service.log(
-                            &name,
-                            format!("{} file(s) that waited put into the Inbox", delivered.files),
-                        );
-                        for (path, why) in delivered.stayed {
-                            service.log(&name, format!("{path} still waits for the Inbox: {why}"));
-                        }
-                        for (path, why) in delivered.failed {
-                            service.log(&name, format!("{path} did not go into the Inbox: {why}"));
-                        }
-                    }
-                    Err(e) => warn!("{name}: delivering the waiting files: {e:#}"),
-                }
-            }
-            if !single {
-                return;
-            }
-            let flags = service
-                .lock()
-                .current
-                .as_ref()
-                .filter(|c| c.name == name)
-                .map(|c| {
-                    c.collecting.store(true, Ordering::SeqCst);
-                    (Arc::clone(&c.stop), Arc::clone(&c.leave))
-                });
-            let Some((stop, leave)) = flags else {
-                return;
-            };
-            service.with_agent(&name, Agent::collecting).ok();
-            let mut seen = std::collections::HashSet::new();
-            while service.is_up(&name) {
-                let leaving = leave.load(Ordering::SeqCst);
-                if leaving {
-                    service.with_agent(&name, Agent::leaving).ok();
-                }
-                match service.with_agent(&name, |agent| mailbox::collect(&dir, agent, &mut seen)) {
-                    Ok(0) => {}
-                    Ok(count) => service.log(
-                        &name,
-                        format!("{count} file(s) of the Outbox taken, for the host after the run"),
-                    ),
-                    Err(e) => warn!("{name}: taking the Outbox: {e:#}"),
-                }
-                if leaving {
-                    // The last round is in; the window that says so has
-                    // a moment to show before the screen goes.
-                    thread::sleep(Duration::from_secs(2));
-                    stop.store(true, Ordering::SeqCst);
-                    return;
-                }
-                let next = std::time::Instant::now() + mailbox::COLLECT_EVERY;
-                while std::time::Instant::now() < next && !leave.load(Ordering::SeqCst) {
-                    thread::sleep(Duration::from_millis(200));
+                    Some((_, false)) => thread::sleep(Duration::from_millis(200)),
+                    None => return,
                 }
             }
         });
     }
 
     /// The requests about a running environment's programs and files.
-    /// Copies `paths` of the host into the Inbox of `name`, or keeps them
-    /// for its next start, telling the client how far it got; a
-    /// [`Request::CancelTransfer`] stops it.
+    /// Copies `paths` of the host into the Inbox of `name`, through its
+    /// agent while it runs and onto its shared disk while it is stopped,
+    /// telling the client how far it got; a [`Request::CancelTransfer`]
+    /// stops it.
     fn send_files(
         &self,
         name: &str,
@@ -1772,7 +1802,7 @@ impl Service {
         let files = host_files(paths, peer.uid)?;
         let count = files.len();
         let stop = self.start_send(name)?;
-        mailbox::yield_to_others();
+        copy::yield_to_others();
         let up = self.is_up(name);
         let sent = {
             let mut copied = sending(out, total_size(&files));
@@ -1784,12 +1814,12 @@ impl Service {
                         let executable = file.metadata()?.mode() & 0o100 != 0
                             || path.to_ascii_lowercase().ends_with(".appimage");
                         let mut counted =
-                            mailbox::Counted::new(&mut file, &mut copied).stopping(&stop.flag);
+                            copy::Counted::new(&mut file, &mut copied).stopping(&stop.flag);
                         if let Err(e) = agent.put(&path, &mut counted, size, executable) {
                             if e.downcast_ref::<std::io::Error>()
-                                .is_some_and(mailbox::is_stopped)
+                                .is_some_and(copy::is_stopped)
                             {
-                                return Err(mailbox::Stopped { copied: done }.into());
+                                return Err(copy::Stopped { copied: done }.into());
                             }
                             return Err(e);
                         }
@@ -1798,24 +1828,19 @@ impl Service {
                 })
             } else {
                 let dir = self.environment_dir(name)?;
-                mailbox::queue(&dir, files, &mut copied, &stop.flag)
+                let _claim = self.use_share(name)?;
+                Share::open(&dir)?.put(files, &mut copied, &stop.flag)
             }
         };
         match sent {
-            Ok(count) if up => {
+            Ok(count) => {
                 self.log(
                     name,
                     format!("{count} file(s) from the host put into the Inbox"),
                 );
             }
-            Ok(count) => self.log(
-                name,
-                format!(
-                    "{count} file(s) from the host wait for the next start to go into the Inbox"
-                ),
-            ),
             Err(e) => {
-                let Some(stopped) = e.downcast_ref::<mailbox::Stopped>() else {
+                let Some(stopped) = e.downcast_ref::<copy::Stopped>() else {
                     return Err(e);
                 };
                 let copied = stopped.copied;
@@ -1859,35 +1884,27 @@ impl Service {
                 })?;
                 self.log(&name, format!("Killed {title} with everything it started"));
             }
-            Request::RemoveBuffered {
+            Request::RemoveFiles {
                 name,
-                waiting,
-                taken,
+                inbox,
+                outbox,
             } => {
-                if self.lock().current.as_ref().is_some_and(|c| c.name == name) {
-                    bail!("'{name}' is running");
-                }
-                if self.lock().sends.contains_key(&name) {
-                    bail!("files are being sent to '{name}'");
-                }
                 let dir = self.environment_dir(&name)?;
-                let removed =
-                    mailbox::remove_waiting(&dir, &waiting)? + mailbox::remove_taken(&dir, &taken)?;
+                let removed = {
+                    let _claim = self.use_share(&name)?;
+                    Share::open(&dir)?.remove(&inbox, &outbox)?
+                };
                 self.log(
                     &name,
-                    format!("{removed} file(s) removed from the host's buffer"),
+                    format!("{removed} file(s) removed from the shared disk"),
                 );
             }
-            Request::Files { name } if !self.is_up(&name) => {
-                let dir = self.environment_dir(&name)?;
-                let files = gse_protocol::GuestFiles {
-                    inbox: mailbox::waiting(&dir),
-                    outbox: mailbox::taken(&dir),
-                };
+            Request::Files { name } if self.is_up(&name) => {
+                let files = self.with_agent(&name, Agent::files)?;
                 send(out, &Reply::Files { files })?;
             }
             Request::Files { name } => {
-                let files = self.with_agent(&name, Agent::files)?;
+                let files = self.shared_files(&name)?;
                 send(out, &Reply::Files { files })?;
             }
             Request::SendFiles { name, paths } => self.send_files(&name, &paths, peer, out)?,
@@ -1902,12 +1919,39 @@ impl Service {
             }
             Request::TakeFiles { name } => {
                 let dir = self.environment_dir(&name)?;
-                if self.is_up(&name) {
-                    self.with_agent(&name, |agent| mailbox::spool_outbox(&dir, agent))?;
+                // What passes the checks by name, size and content waits
+                // in a file of its own for the antivirus.
+                let spool_path = dir.join("outbox.spool");
+                let mut spool = {
+                    use std::os::unix::fs::OpenOptionsExt as _;
+                    fs::OpenOptions::new()
+                        .write(true)
+                        .create(true)
+                        .truncate(true)
+                        .mode(0o600)
+                        .open(&spool_path)?
+                };
+                copy::yield_to_others();
+                let spooled = if self.is_up(&name) {
+                    self.with_agent(&name, |agent| {
+                        let outbox = agent.files()?.outbox;
+                        take::spool_files(agent, &mut spool, &outbox)
+                    })
+                } else {
+                    self.use_share(&name).and_then(|_claim| {
+                        let share = Share::open(&dir)?;
+                        let mut outbox = share.outbox()?;
+                        let files = outbox.files();
+                        take::spool_files(&mut outbox, &mut spool, &files)
+                    })
+                };
+                drop(spool);
+                if let Err(e) = spooled {
+                    fs::remove_file(&spool_path).ok();
+                    return Err(e);
                 }
-                mailbox::yield_to_others();
                 let scratch = self.lock().store.scratch(&name);
-                let (passed, refused) = mailbox::hand_over(&dir, out, &scratch, &scan)?;
+                let (passed, refused) = take::hand_over(&spool_path, out, &scratch, &scan)?;
                 self.log(
                     &name,
                     format!("{passed} file(s) of the Outbox taken to the host, {refused} refused"),
@@ -2051,12 +2095,14 @@ impl Service {
             }
             Request::Reset { name } => {
                 self.not_running(&name)?;
+                let _claim = self.use_share(&name)?;
                 self.lock().store.reset(&name)?;
                 self.log(&name, "Reset: the next start begins from the image");
                 self.broadcast(&Event::Changed);
             }
             Request::Rename { name, to } => {
                 self.not_running(&name)?;
+                let _claim = self.use_share(&name)?;
                 self.lock().store.rename(&name, &to)?;
                 self.log(&to, format!("Renamed from {name}"));
                 self.broadcast(&Event::Changed);
@@ -2066,6 +2112,7 @@ impl Service {
             }
             Request::Delete { name } => {
                 self.not_running(&name)?;
+                let _claim = self.use_share(&name)?;
                 self.lock().store.delete(&name)?;
                 self.broadcast(&Event::Changed);
             }
@@ -2131,7 +2178,7 @@ impl Service {
             | Request::EndProcess { .. }
             | Request::EndApp { .. }
             | Request::Files { .. }
-            | Request::RemoveBuffered { .. }
+            | Request::RemoveFiles { .. }
             | Request::SendFiles { .. }
             | Request::TakeFiles { .. }
             | Request::CancelTransfer { .. }) => self.handle_guest(request, peer, out)?,
@@ -2289,17 +2336,6 @@ fn open_appimages(preset: &HostPreset, uid: u32) -> Result<Vec<(String, fs::File
         .collect()
 }
 
-/// Tells the client on `out` that the Outbox file `path` stays inside.
-fn refuse(out: &mut dyn std::io::Write, path: &str, reason: String) -> std::io::Result<()> {
-    send(
-        out,
-        &Reply::Refused {
-            path: path.to_owned(),
-            reason,
-        },
-    )
-}
-
 /// Has the antivirus look at the files below `staging`, which it may read
 /// then.
 fn scan(staging: &Path) -> Result<Vec<antivirus::Found>> {
@@ -2309,63 +2345,6 @@ fn scan(staging: &Path) -> Result<Vec<antivirus::Found>> {
     antivirus::Antivirus::new(antivirus::ROOT)
         .scan(staging)
         .context("the files cannot pass the antivirus")
-}
-
-/// Files kept in the Outbox, each with why.
-pub type Refusals = Vec<(String, String)>;
-
-/// Copies `files` of the Outbox through `agent` onto `out`, file by file,
-/// with the outbound checks; returns the files that passed and the ones
-/// refused.
-pub fn take_files(
-    agent: &mut Agent,
-    out: &mut dyn std::io::Write,
-    files: &[gse_protocol::GuestFile],
-) -> Result<(Vec<gse_protocol::GuestFile>, Refusals)> {
-    let (mut passed, mut refused, mut total) = (Vec::new(), Vec::new(), 0_u64);
-    for file in files {
-        if passed.len() + refused.len() >= checks::MAX_TAKE_FILES {
-            let reason = format!("a take holds at most {} files", checks::MAX_TAKE_FILES);
-            refuse(out, &file.path, reason.clone())?;
-            refused.push((file.path.clone(), reason));
-            continue;
-        }
-        if let Some(reason) = checks::by_name(&file.path) {
-            refuse(out, &file.path, reason.clone())?;
-            refused.push((file.path.clone(), reason));
-            continue;
-        }
-        let room = checks::MAX_TAKE.saturating_sub(total);
-        let mut forward = checks::Forward::new(out, &file.path, file.size);
-        let outcome = agent
-            .get(&file.path, &mut forward, room)
-            .and_then(|size| Ok((size, forward.finish()?)));
-        let (started, verdict) = (forward.started(), forward.refused.take());
-        match (outcome, verdict) {
-            (Ok((size, ())), None) => {
-                passed.push(gse_protocol::GuestFile {
-                    path: file.path.clone(),
-                    size,
-                });
-                total += size;
-            }
-            (Ok(_), Some(reason)) => {
-                refuse(out, &file.path, reason.clone())?;
-                refused.push((file.path.clone(), reason));
-            }
-            // The client drops a file refused after it began.
-            (Err(e), _) => {
-                let reason = if started {
-                    format!("it broke off: {e:#}")
-                } else {
-                    format!("{e:#}")
-                };
-                refuse(out, &file.path, reason.clone())?;
-                refused.push((file.path.clone(), reason));
-            }
-        }
-    }
-    Ok((passed, refused))
 }
 
 /// The files `paths` name for the Inbox, opened for `uid`: a file under its
@@ -2599,6 +2578,8 @@ pub fn serve(root: Root) -> Result<()> {
         watchers: Vec::new(),
         agent: Arc::default(),
         sends: HashMap::new(),
+        disk_users: std::collections::HashSet::new(),
+        listings: HashMap::new(),
         moving: None,
         disk_work: None,
     })));
@@ -2951,6 +2932,8 @@ mod tests {
             watchers: Vec::new(),
             agent: Arc::default(),
             sends: HashMap::new(),
+            disk_users: std::collections::HashSet::new(),
+            listings: HashMap::new(),
             moving: None,
             disk_work: None,
         })))

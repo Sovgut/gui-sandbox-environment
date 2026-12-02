@@ -50,10 +50,10 @@ pub struct VmSpec {
     pub home_disk: Option<PathBuf>,
     /// Extra raw disks attached read-only, such as a cloud-init seed.
     pub read_only_disks: Vec<PathBuf>,
-    /// Carriers of files for the Inbox (`gse_protocol::carrier`), attached
-    /// read-only as disks with the serials `gse-inbox-0`, `gse-inbox-1`...
-    /// in this order.
-    pub inbox_disks: Vec<PathBuf>,
+    /// The shared disk (`gse_protocol::share`), a raw file the guest finds
+    /// by its serial and keeps its Inbox and Outbox on. What the guest
+    /// frees or fills with zeros is given back to the host's file system.
+    pub share_disk: Option<PathBuf>,
     /// This VM's copy of the UEFI variable store.
     pub firmware_vars: PathBuf,
     pub memory_mib: u32,
@@ -116,7 +116,8 @@ pub struct VmSpec {
     pub journal_log: Option<PathBuf>,
     /// The account QEMU drops to once its devices are open.
     pub run_as: Option<String>,
-    /// Whether the disk and the home disk go past the host's page cache
+    /// Whether the disk, the home disk and the shared disk go past the
+    /// host's page cache
     /// (`cache=none`), so a guest writing gigabytes does not fill it. Only
     /// for files that do not copy on write: direct I/O into a btrfs file
     /// with checksums can store a block whose checksum no longer matches
@@ -225,17 +226,18 @@ impl VmSpec {
                 "virtio-blk-pci,drive=home,serial=gse-home".to_owned(),
             ]);
         }
-        for (index, carrier) in self.inbox_disks.iter().enumerate() {
+        if let Some(share) = &self.share_disk {
             args.extend([
                 "-drive".to_owned(),
                 format!(
-                    "if=none,id=inbox{index},file={},format=raw,readonly=on",
-                    carrier.display()
+                    "if=none,id=share,file={},format=raw,discard=unmap,detect-zeroes=unmap{}",
+                    share.display(),
+                    self.cache()
                 ),
                 "-device".to_owned(),
                 format!(
-                    "virtio-blk-pci,drive=inbox{index},serial={}{index}",
-                    gse_protocol::carrier::SERIAL
+                    "virtio-blk-pci,drive=share,serial={}",
+                    gse_protocol::share::SERIAL
                 ),
             ]);
         }
@@ -492,7 +494,7 @@ mod tests {
             disk: "/vm/disk.qcow2".into(),
             home_disk: None,
             read_only_disks: vec!["/vm/seed.img".into()],
-            inbox_disks: Vec::new(),
+            share_disk: None,
             firmware_vars: "/vm/OVMF_VARS.qcow2".into(),
             memory_mib: 12288,
             cpus: 8,
@@ -712,21 +714,14 @@ mod tests {
     }
 
     #[test]
-    fn carriers_go_as_read_only_disks_with_numbered_serials() {
+    fn the_shared_disk_gives_back_what_the_guest_frees() {
         let mut environment = spec();
-        environment.inbox_disks = vec![
-            "/var/lib/gse/a.carrier".into(),
-            "/var/lib/gse/b.carrier".into(),
-        ];
+        environment.share_disk = Some("/vm/share.img".into());
         let args = environment.command_line();
-        let drives = after(&args, "-drive");
-        assert!(
-            drives
-                .contains(&"if=none,id=inbox1,file=/var/lib/gse/b.carrier,format=raw,readonly=on")
-        );
-        assert!(
-            after(&args, "-device").contains(&"virtio-blk-pci,drive=inbox0,serial=gse-inbox-0")
-        );
+        assert!(after(&args, "-drive").contains(
+            &"if=none,id=share,file=/vm/share.img,format=raw,discard=unmap,detect-zeroes=unmap"
+        ));
+        assert!(after(&args, "-device").contains(&"virtio-blk-pci,drive=share,serial=gse-share"));
     }
 
     #[test]

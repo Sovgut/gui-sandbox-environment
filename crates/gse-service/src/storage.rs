@@ -218,7 +218,7 @@ fn reload_units() {
 }
 
 /// Copies the folder `from` to `to` with owners, modes and times, files
-/// through [`crate::mailbox::paced_copy`]; `copied` hears of the bytes.
+/// through [`crate::copy::paced_copy`]; `copied` hears of the bytes.
 fn copy_tree(from: &Path, to: &Path, copied: &mut dyn FnMut(u64), stop: &AtomicBool) -> Result<()> {
     let meta = fs::symlink_metadata(from)?;
     fs::create_dir(to).with_context(|| format!("creating {}", to.display()))?;
@@ -237,9 +237,9 @@ fn copy_tree(from: &Path, to: &Path, copied: &mut dyn FnMut(u64), stop: &AtomicB
             let mut input = fs::File::open(&source)?;
             let mut output = fs::File::create_new(&target)
                 .with_context(|| format!("creating {}", target.display()))?;
-            let mut counted = crate::mailbox::Counted::new(&mut input, copied).stopping(stop);
-            crate::mailbox::paced_copy(&mut counted, &mut output).map_err(|e| {
-                if crate::mailbox::is_stopped(&e) {
+            let mut counted = crate::copy::Counted::new(&mut input, copied).stopping(stop);
+            crate::copy::paced_copy(&mut counted, &mut output).map_err(|e| {
+                if crate::copy::is_stopped(&e) {
                     anyhow::anyhow!("the move was stopped")
                 } else {
                     anyhow::Error::new(e).context(format!("copying {}", source.display()))

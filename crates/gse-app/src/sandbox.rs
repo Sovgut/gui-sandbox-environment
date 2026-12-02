@@ -1069,7 +1069,7 @@ impl Home {
             )
             .child(line(
                 "Reset",
-                "Back to a clean copy of its set; everything inside, /home included, is lost",
+                "Back to a clean copy of its set; everything inside, /home, Inbox and Outbox included, is lost",
                 self.discard_control(name, Confirm::Reset, running, cx),
             ))
             .child(line(
@@ -1354,8 +1354,8 @@ impl Home {
             "{takes}, so the sandbox takes it whole, with your keyboard, mouse and sound. Your \
              desktop session closes as if you logged out: save your work and close your apps \
              first. When the sandbox stops, the login screen comes back. Files you put in its \
-             Outbox meanwhile wait in its Files tab; files sent in before it starts are in its \
-             Inbox.{keep}"
+             Outbox meanwhile are in its Files tab once it stops; files sent in before it \
+             starts are in its Inbox.{keep}"
         )
     }
 

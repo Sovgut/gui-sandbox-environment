@@ -79,8 +79,8 @@ pub struct Launch {
     pub name: String,
     pub disk: PathBuf,
     pub read_only_disks: Vec<PathBuf>,
-    /// Carriers of files waiting for the Inbox (see `VmSpec::inbox_disks`).
-    pub inbox_disks: Vec<PathBuf>,
+    /// The shared disk (see `VmSpec::share_disk`).
+    pub share_disk: Option<PathBuf>,
     /// The host devices it takes, beyond the defaults.
     pub devices: gse_protocol::Devices,
     pub gpu: PciAddress,
@@ -100,8 +100,8 @@ pub struct Launch {
     /// The host user's keyboard layouts, which the guest takes.
     pub keyboard: Option<gse_protocol::Keyboard>,
     /// Raised when the user asks to leave by the keyboard (one GPU); the
-    /// service then stops the environment once it took the Outbox. Without
-    /// it the keys stop the environment at once.
+    /// service then stops the environment once its guest wrote its shared
+    /// disk out. Without it the keys stop the environment at once.
     pub leave: Option<std::sync::Arc<AtomicBool>>,
 }
 
@@ -173,7 +173,7 @@ pub fn run(root: &Root, args: &RunArgs, stop: &AtomicBool, dry_run: bool) -> Res
             .iter()
             .map(|p| fs::canonicalize(p).with_context(|| format!("disk {}", p.display())))
             .collect::<Result<Vec<_>>>()?,
-        inbox_disks: Vec::new(),
+        share_disk: None,
         devices: gse_protocol::Devices::default(),
         gpu: args.gpu,
         memory_mib: args.memory_mib,
@@ -237,7 +237,9 @@ pub fn launch_environment(
         path
     });
     let home = Some(dir.join("home.qcow2")).filter(|home| home.exists());
-    let direct_io = nocow::is_set(&launch.disk) && home.as_deref().is_none_or(nocow::is_set);
+    let direct_io = nocow::is_set(&launch.disk)
+        && home.as_deref().is_none_or(nocow::is_set)
+        && launch.share_disk.as_deref().is_none_or(nocow::is_set);
     let guest_program = guest_program_disk(dir, dry_run);
     let cpu = host_cpu();
     // The GPU's own functions stay for the whole run; a sound card of the
@@ -250,7 +252,7 @@ pub fn launch_environment(
         disk: launch.disk.clone(),
         home_disk: home.clone(),
         read_only_disks: launch.read_only_disks.clone(),
-        inbox_disks: launch.inbox_disks.clone(),
+        share_disk: launch.share_disk.clone(),
         firmware_vars: dir.join("OVMF_VARS.qcow2"),
         memory_mib: launch.memory_mib,
         cpus: guest_cpus(launch.cpus, &cpu),

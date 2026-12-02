@@ -22,6 +22,9 @@ const ANSWER_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long the answer to a file put into the Inbox may take: the guest
 /// writes it to disk as it arrives, but the last part is synced first.
 const PUT_END_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long the guest may take to write its shared disk out before it is
+/// stopped.
+const SYNC_TIMEOUT: Duration = Duration::from_secs(5);
 /// Lines with another call's id skipped before giving up on an answer.
 const MAX_STRAY: usize = 64;
 /// The most processes a listing may hold.
@@ -102,54 +105,6 @@ impl Agent {
     fn ask(&mut self, body: Call) -> Result<Answer> {
         let id = self.call(body)?;
         self.answer(id)
-    }
-
-    /// Tells the agent that `files` of `bytes` in all follow, kept for this
-    /// start, so the guest shows them arriving. An agent before version 2
-    /// takes them without a word.
-    pub fn announce(&mut self, files: usize, bytes: u64) -> Result<()> {
-        if self.version < 2 {
-            return Ok(());
-        }
-        self.done(Call::Incoming {
-            files: u32::try_from(files).unwrap_or(u32::MAX),
-            bytes,
-        })
-    }
-
-    /// Calls `body` on an agent of version 4 on; an older one goes without.
-    fn tell(&mut self, body: Call) -> Result<()> {
-        if self.version < 4 {
-            return Ok(());
-        }
-        self.done(body)
-    }
-
-    /// The host takes the Outbox by itself while this environment runs.
-    pub fn collecting(&mut self) -> Result<()> {
-        self.tell(Call::Collecting)
-    }
-
-    /// `files` of `bytes` in all leave the Outbox now.
-    pub fn outgoing(&mut self, files: usize, bytes: u64) -> Result<()> {
-        self.tell(Call::Outgoing {
-            files: u32::try_from(files).unwrap_or(u32::MAX),
-            bytes,
-        })
-    }
-
-    /// What a round of taking the Outbox did.
-    pub fn collected(
-        &mut self,
-        taken: Vec<gse_protocol::GuestFile>,
-        refused: Vec<(String, String)>,
-    ) -> Result<()> {
-        self.tell(Call::Collected { taken, refused })
-    }
-
-    /// The user asked to leave.
-    pub fn leaving(&mut self) -> Result<()> {
-        self.tell(Call::Leaving)
     }
 
     fn done(&mut self, body: Call) -> Result<()> {
@@ -268,37 +223,17 @@ impl Agent {
         }
     }
 
-    /// Has the agent put the files of the carrier disk `serial` into the
-    /// Inbox; returns how many went in, and the ones that did not with why.
-    /// Its progress keeps the answer's timeout from running out however
-    /// long the copy takes.
-    pub fn import(&mut self, serial: &str) -> Result<(usize, Vec<(String, String)>)> {
-        if self.version < 5 {
-            bail!("this sandbox's agent cannot read files from a disk");
+    /// Has the guest write out what its shared disk still holds in memory;
+    /// an agent before version 6 has no such disk. The guest gets
+    /// [`SYNC_TIMEOUT`] for it.
+    pub fn sync(&mut self) -> Result<()> {
+        if self.version < 6 {
+            return Ok(());
         }
-        let id = self.call(Call::Import {
-            serial: serial.to_owned(),
-        })?;
-        // The agent reports every two seconds from a thread of its own; a
-        // guest whose disk stalls everything may still miss a few.
-        self.stream.set_read_timeout(Some(PUT_END_TIMEOUT))?;
-        let outcome = loop {
-            match self.answer(id) {
-                Ok(Answer::Importing { .. }) => {}
-                Ok(Answer::Imported { put, mut failed }) => {
-                    failed.truncate(agent::MAX_FILES);
-                    for (path, why) in &mut failed {
-                        path.truncate(4096);
-                        why.truncate(500);
-                    }
-                    break Ok((put, failed));
-                }
-                Ok(_) => break Err(anyhow::anyhow!("the agent answered something else")),
-                Err(e) => break Err(e),
-            }
-        };
+        self.stream.set_read_timeout(Some(SYNC_TIMEOUT))?;
+        let done = self.done(Call::Sync);
         self.stream.set_read_timeout(Some(ANSWER_TIMEOUT))?;
-        outcome
+        done
     }
 
     /// Copies the Outbox file at `path` into `to`, refusing more than

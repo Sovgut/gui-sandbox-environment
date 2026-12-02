@@ -565,8 +565,6 @@ pub fn files() -> GuestFiles {
     }
 }
 
-/// A stopped sandbox's: files waiting for its next start, and what was
-/// taken out of it while it ran on the whole screen.
 /// The host's devices: a USB microphone, a gamepad, a flash drive, the
 /// keyboard, which no sandbox takes, and a monitor's control device of no
 /// known kind, beside the board's sound card.
@@ -599,6 +597,7 @@ pub fn host_devices() -> crate::client::HostDevices {
     }
 }
 
+/// What a stopped sandbox's Inbox and Outbox hold.
 pub fn files_between_runs() -> GuestFiles {
     GuestFiles {
         inbox: vec![

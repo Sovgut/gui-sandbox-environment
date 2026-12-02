@@ -8,6 +8,7 @@
 mod agent;
 mod antivirus;
 mod checks;
+mod copy;
 mod daemon;
 mod desktop;
 mod fedora;
@@ -15,12 +16,13 @@ mod gpu;
 mod hostinput;
 mod image;
 mod logs;
-mod mailbox;
 mod net;
 mod nocow;
 mod presets;
 mod setup;
+mod share;
 mod storage;
+mod take;
 mod vm;
 
 use std::fs;

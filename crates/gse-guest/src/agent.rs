@@ -2,7 +2,9 @@
 //! [`agent::PORT`], as root, and never speaks first. It lists the processes
 //! of `guest` by the program each belongs to, with the program that
 //! started each program, ends them, and moves files into `guest`'s
-//! `~/Inbox` and out of `~/Outbox`.
+//! `~/Inbox` and out of `~/Outbox`. Both folders are on the shared disk
+//! ([`crate::share`]), which the agent mounts as it starts; an environment
+//! started without that disk keeps them in `guest`'s home.
 //!
 //! The port's device node belongs to root, so no program of `guest` can
 //! stand in for the agent. `guest` owns the two folders, though, and can
@@ -18,14 +20,14 @@ use std::io::{BufReader, Read as _, Write as _};
 use std::os::fd::OwnedFd;
 use std::path::Path;
 use std::thread::sleep;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use gse_protocol::agent::{self, Answer, Call, Message};
-use gse_protocol::carrier::{self, Entry, Index};
-use gse_protocol::{GuestApp, GuestFile, GuestFiles, GuestProcess, receive, send};
+use gse_protocol::share::{INBOX, OUTBOX};
+use gse_protocol::{GuestApp, GuestFile, GuestFiles, GuestProcess, numbered, receive, send};
 use rustix::fs::{FileType, Gid, Mode, OFlags, ResolveFlags, Uid};
 use rustix::process::{Pid, PidfdFlags, Signal};
 use sha2::{Digest as _, Sha256};
@@ -62,11 +64,6 @@ const MAX_ANCESTRY: usize = 64;
 /// to disk: the last sync, which the host waits for, stays short, and no
 /// gigabytes pile up in the page cache for the kernel to flush at once.
 const PACE: u64 = 32 << 20;
-/// What the name of a file ends in while an import writes it.
-const PART: &str = ".gse-part";
-/// How often an import tells the host how far it got.
-const PROGRESS_EVERY: Duration = Duration::from_secs(2);
-
 /// The `guest` account.
 #[derive(Debug, Clone, Copy)]
 struct Account {
@@ -109,10 +106,8 @@ pub fn serve() -> Result<()> {
         reader: BufReader::new(port.try_clone()?),
         writer: port,
         upload: None,
-        incoming: None,
-        outgoing: None,
+        shared: crate::share::mount(&format!("/home/{GUEST}"), guest.uid, guest.gid),
     };
-    crate::incoming::install_outbox_wait();
     hide_udmabuf();
     loop {
         if let Err(e) = agent.serve_connection() {
@@ -156,10 +151,8 @@ struct Agent {
     reader: BufReader<File>,
     writer: File,
     upload: Option<Upload>,
-    /// The files the host kept for this start, while they arrive.
-    incoming: Option<crate::incoming::Batch>,
-    /// The files the host takes out of the Outbox now, while they leave.
-    outgoing: Option<crate::incoming::Batch>,
+    /// Whether the Inbox and the Outbox are on the shared disk.
+    shared: bool,
 }
 
 impl Agent {
@@ -206,15 +199,6 @@ impl Agent {
         {
             self.abandon_upload();
         }
-        // A host that moved on to something else sends no more of the
-        // batch: it ends short, so the desktop stops waiting for it.
-        if !matches!(
-            body,
-            Call::Put { .. } | Call::Chunk { .. } | Call::PutEnd { .. } | Call::Import { .. }
-        ) && let Some(mut batch) = self.incoming.take()
-        {
-            batch.end();
-        }
         Ok(Some(match body {
             Call::Hello => Answer::Hello {
                 version: agent::VERSION,
@@ -230,12 +214,15 @@ impl Agent {
                 end_app(self.guest, &unit)?;
                 Answer::Done
             }
-            Call::Files => Answer::Files {
-                files: GuestFiles {
-                    inbox: list(&format!("/home/{GUEST}/Inbox")),
-                    outbox: list(&format!("/home/{GUEST}/Outbox")),
-                },
-            },
+            Call::Files => {
+                let base = self.base();
+                Answer::Files {
+                    files: GuestFiles {
+                        inbox: list(&format!("{base}/{INBOX}")),
+                        outbox: list(&format!("{base}/{OUTBOX}")),
+                    },
+                }
+            }
             Call::Put {
                 path,
                 size,
@@ -256,55 +243,35 @@ impl Agent {
                 self.get(id, &path)?;
                 return Ok(None);
             }
-            Call::Import { serial } => self.import(id, &serial)?,
-            // An empty batch only ends the one before, which the check
-            // above did.
-            Call::Incoming { files, bytes } => {
-                if files > 0 {
-                    self.incoming = Some(crate::incoming::Batch::new(
-                        crate::incoming::Kind::In,
-                        files,
-                        bytes,
-                    ));
+            Call::Sync => {
+                if self.shared {
+                    crate::share::sync()?;
+                } else {
+                    rustix::fs::sync();
                 }
-                Answer::Done
-            }
-            Call::Collecting => {
-                crate::incoming::collecting();
-                Answer::Done
-            }
-            Call::Outgoing { files, bytes } => {
-                if files > 0 {
-                    self.outgoing = Some(crate::incoming::Batch::new(
-                        crate::incoming::Kind::Out,
-                        files,
-                        bytes,
-                    ));
-                }
-                Answer::Done
-            }
-            Call::Collected { taken, refused } => {
-                if let Some(mut batch) = self.outgoing.take() {
-                    batch.end();
-                }
-                crate::incoming::collected(&taken, &refused);
-                Answer::Done
-            }
-            Call::Leaving => {
-                crate::incoming::leaving();
                 Answer::Done
             }
         }))
     }
 
-    /// The folder `name` of `guest`'s home, made if it is missing.
+    /// Where the Inbox and the Outbox are: the shared disk, or `guest`'s
+    /// home in an environment started without it.
+    fn base(&self) -> String {
+        if self.shared {
+            crate::share::MOUNT.to_owned()
+        } else {
+            format!("/home/{GUEST}")
+        }
+    }
+
+    /// The folder `name` (the Inbox or the Outbox), made if it is missing.
     fn folder(&self, name: &str) -> Result<OwnedFd> {
-        let home = rustix::fs::open(
-            format!("/home/{GUEST}"),
+        let base = rustix::fs::open(
+            self.base(),
             OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::empty(),
         )?;
-        self.subfolder(&home, name)
+        self.subfolder(&base, name)
     }
 
     /// The folder `name` inside `dir`, made for `guest` if it is missing.
@@ -337,12 +304,9 @@ impl Agent {
         if size > agent::MAX_SENT_FILE {
             bail!("{path} is larger than {} bytes", agent::MAX_SENT_FILE);
         }
-        if let Some(batch) = &mut self.incoming {
-            batch.file(path);
-        }
         let parts = components(path)?;
         let (name, parents) = parts.split_last().context("empty path")?;
-        let mut dir = self.folder("Inbox")?;
+        let mut dir = self.folder(INBOX)?;
         for part in parents {
             dir = self.subfolder(&dir, part)?;
         }
@@ -405,9 +369,6 @@ impl Agent {
             self.abandon_upload();
             return Err(e.into());
         }
-        if let Some(batch) = &mut self.incoming {
-            batch.bytes(len);
-        }
         Ok(())
     }
 
@@ -424,181 +385,6 @@ impl Agent {
             bail!("the file arrived damaged");
         }
         upload.file.sync_all()?;
-        if self
-            .incoming
-            .as_mut()
-            .is_some_and(crate::incoming::Batch::arrived)
-        {
-            self.incoming = None;
-        }
-        Ok(())
-    }
-
-    /// Puts the files of the carrier disk `serial` into the Inbox (see
-    /// `gse_protocol::carrier`), telling the host how far it got every
-    /// [`PROGRESS_EVERY`]. The host wrote the carrier, but a carrier is
-    /// read as carefully as anything else that names paths in the Inbox.
-    fn import(&mut self, id: u64, serial: &str) -> Result<Answer> {
-        use std::os::unix::fs::FileExt as _;
-        let number = serial
-            .strip_prefix(carrier::SERIAL)
-            .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-            .context("not the serial of a carrier")?;
-        let device = format!("/dev/disk/by-id/virtio-{}{number}", carrier::SERIAL);
-        let disk = File::open(&device).with_context(|| device.clone())?;
-        let size = rustix::fs::seek(&disk, rustix::fs::SeekFrom::End(0))?;
-        let mut block = vec![0; usize::try_from(carrier::BLOCK)?];
-        disk.read_exact_at(
-            &mut block,
-            size.checked_sub(carrier::BLOCK).context("no trailer")?,
-        )?;
-        let (offset, len) = carrier::parse_trailer(&block).context("no carrier on the disk")?;
-        if len > carrier::MAX_INDEX || offset.saturating_add(len) > size {
-            bail!("the carrier's index lies outside it");
-        }
-        let mut index = vec![0; usize::try_from(len)?];
-        disk.read_exact_at(&mut index, offset)?;
-        let index: Index = serde_json::from_slice(&index).context("the carrier's index")?;
-        index.check(offset).map_err(anyhow::Error::msg)?;
-        // The host hears how far the import got every [`PROGRESS_EVERY`]
-        // from a thread of its own: a write or a sync that a slow disk holds
-        // for a minute must not look like an agent that went away.
-        let done = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let over = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let beat = {
-            let (done, over) = (done.clone(), over.clone());
-            let mut port = self.writer.try_clone()?;
-            std::thread::spawn(move || {
-                use std::sync::atomic::Ordering;
-                let mut since = Instant::now();
-                while !over.load(Ordering::SeqCst) {
-                    sleep(Duration::from_millis(100));
-                    if since.elapsed() >= PROGRESS_EVERY {
-                        since = Instant::now();
-                        let body = Answer::Importing {
-                            done: done.load(Ordering::SeqCst),
-                        };
-                        if send(&mut port, &Message { id, body }).is_err() {
-                            return;
-                        }
-                    }
-                }
-            })
-        };
-        let mut put = 0;
-        let mut failed = Vec::new();
-        for entry in index.files {
-            match self.import_file(id, &disk, &entry, &done) {
-                Ok(()) => put += 1,
-                Err(e) => failed.push((entry.path, format!("{e:#}"))),
-            }
-        }
-        over.store(true, std::sync::atomic::Ordering::SeqCst);
-        beat.join().ok();
-        Ok(Answer::Imported { put, failed })
-    }
-
-    /// Copies one file of a carrier into the Inbox, adding its bytes to
-    /// `done`. It is written under a name ending in [`PART`] and takes its
-    /// own name only once whole, so an import that was cut off leaves
-    /// nothing that looks like the file; a file already there under that
-    /// name with that size came from an earlier import of this carrier and
-    /// is left as it is.
-    fn import_file(
-        &mut self,
-        id: u64,
-        disk: &File,
-        entry: &Entry,
-        done: &std::sync::atomic::AtomicU64,
-    ) -> Result<()> {
-        use std::os::unix::fs::FileExt as _;
-        use std::sync::atomic::Ordering;
-        let part = format!("{}{PART}", entry.path);
-        self.start_upload(id, &part, entry.size, entry.executable)?;
-        let upload = self.upload.take().context("no file is arriving")?;
-        if let Some(batch) = &mut self.incoming {
-            batch.file(&entry.path);
-        }
-        let name = entry.path.rsplit('/').next().unwrap_or(&entry.path);
-        let drop_part = || {
-            rustix::fs::unlinkat(
-                &upload.dir,
-                upload.name.as_str(),
-                rustix::fs::AtFlags::empty(),
-            )
-            .ok();
-        };
-        let there = rustix::fs::statat(&upload.dir, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
-            .is_ok_and(|stat| {
-                FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile
-                    && u64::try_from(stat.st_size).is_ok_and(|size| size == entry.size)
-            });
-        let copied = (|| -> Result<()> {
-            if there {
-                done.fetch_add(entry.size, Ordering::SeqCst);
-                if let Some(batch) = &mut self.incoming {
-                    batch.bytes(entry.size);
-                }
-                drop_part();
-                return Ok(());
-            }
-            let mut buffer = vec![0; 1 << 20];
-            let mut file = &upload.file;
-            let mut copied = 0;
-            let mut hash = Sha256::new();
-            while copied < entry.size {
-                let part = usize::try_from((entry.size - copied).min(buffer.len() as u64))?;
-                disk.read_exact_at(&mut buffer[..part], entry.offset + copied)?;
-                hash.update(&buffer[..part]);
-                file.write_all(&buffer[..part])?;
-                copied += part as u64;
-                done.fetch_add(part as u64, Ordering::SeqCst);
-                if let Some(batch) = &mut self.incoming {
-                    batch.bytes(part as u64);
-                }
-            }
-            // One sync a file: the kernel writes back as the copy goes, and
-            // a sync every few megabytes costs a slow disk most of its speed.
-            file.sync_all()?;
-            // What the host read when it wrote the carrier is what was read
-            // back from the disk, or the file does not count as arrived.
-            if let Some(expected) = &entry.sha256
-                && *expected != hex(&hash.finalize())
-            {
-                bail!("it arrived damaged: its checksum is not the one the host wrote");
-            }
-            // Its own name, or a numbered one when another file has it.
-            for n in 0..100 {
-                match rustix::fs::renameat_with(
-                    &upload.dir,
-                    upload.name.as_str(),
-                    &upload.dir,
-                    numbered(name, n),
-                    rustix::fs::RenameFlags::NOREPLACE,
-                ) {
-                    Ok(()) => return Ok(()),
-                    Err(rustix::io::Errno::EXIST) => {}
-                    Err(e) => return Err(e.into()),
-                }
-            }
-            bail!("too many files of that name")
-        })();
-        if let Err(e) = copied {
-            drop_part();
-            return Err(e);
-        }
-        // A part an import that was cut off left behind.
-        let first = numbered(&format!("{name}{PART}"), 0);
-        if first != upload.name {
-            rustix::fs::unlinkat(&upload.dir, first.as_str(), rustix::fs::AtFlags::empty()).ok();
-        }
-        if self
-            .incoming
-            .as_mut()
-            .is_some_and(crate::incoming::Batch::arrived)
-        {
-            self.incoming = None;
-        }
         Ok(())
     }
 
@@ -616,7 +402,7 @@ impl Agent {
 
     fn get(&mut self, id: u64, path: &str) -> Result<()> {
         components(path)?;
-        let outbox = self.folder("Outbox")?;
+        let outbox = self.folder(OUTBOX)?;
         let fd = rustix::fs::openat2(
             &outbox,
             path,
@@ -640,18 +426,12 @@ impl Agent {
         let mut hash = Sha256::new();
         let mut buffer = vec![0; agent::CHUNK];
         let mut sent = 0_u64;
-        if let Some(batch) = &mut self.outgoing {
-            batch.file(path);
-        }
         loop {
             let read = file.read(&mut buffer)?;
             if read == 0 {
                 break;
             }
             sent += read as u64;
-            if let Some(batch) = &mut self.outgoing {
-                batch.bytes(read as u64);
-            }
             if sent > agent::MAX_TAKEN_FILE {
                 bail!("{path} grew past {} bytes", agent::MAX_TAKEN_FILE);
             }
@@ -662,13 +442,6 @@ impl Agent {
                     data: BASE64.encode(&buffer[..read]),
                 },
             )?;
-        }
-        if self
-            .outgoing
-            .as_mut()
-            .is_some_and(crate::incoming::Batch::arrived)
-        {
-            self.outgoing = None;
         }
         self.answer(
             id,
@@ -700,17 +473,6 @@ fn components(path: &str) -> Result<Vec<&str>> {
         bail!("'{path}' is not a plain relative path");
     }
     Ok(parts)
-}
-
-/// `name`, or with ` (n)` before its extension for the n-th other file.
-fn numbered(name: &str, n: usize) -> String {
-    if n == 0 {
-        return name.to_owned();
-    }
-    match name.rsplit_once('.') {
-        Some((stem, ext)) if !stem.is_empty() => format!("{stem} ({n}).{ext}"),
-        _ => format!("{name} ({n})"),
-    }
 }
 
 fn hex(bytes: &[u8]) -> String {

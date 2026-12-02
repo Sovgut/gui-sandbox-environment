@@ -284,9 +284,9 @@ and `/sys`, without disk UUIDs, host names or user names; the ignored test
   mice come back with the keyboard. QEMU says nothing when it lets go, so
   the service reads every device as well and gets nothing while they are
   grabbed: the first key, button or motion it sees means the user asked to
-  leave. The guest then shows that the screen goes dark, the service takes
-  the Outbox once more and stops the VM; before the desktop is up, or
-  after two minutes at most, it stops it at once. The guest never sees the
+  leave. The service then has the guest write its shared disk out and
+  stops the VM; before the desktop is up it stops it at once, and after
+  20 s at most whatever the guest does. The guest never sees the
   devices, so it can neither fake the exit nor block it.
 - A suspended VM cannot be resumed after the GPU is reclaimed: consumer GeForce
   cards do not support saving VM state with a passed-through device.
@@ -668,55 +668,78 @@ version. A preset installs it as an `appimage` entry.
   service, and it needs no host kernel module or address the way vsock
   does. QEMU serves the host end on a socket only root reaches
   (`/run/gse/<name>.agent`).
-- **Files outside a run** (`crates/gse-service/src/mailbox.rs`): on a
-  single GPU the app is gone while the environment owns the screen, so the
-  service carries files itself. Sent in while the environment is stopped,
-  files wait in its folder (`inbox-waiting/`) as carriers
-  (`gse_protocol::carrier`), one for each send: the files back to back from
-  4 KiB-aligned offsets, a JSON index and a trailer block that says where
-  the index is. The index holds the SHA-256 of each file the service read
-  as it wrote the carrier, and the agent checks what it copies out against
-  it: a file that differs does not arrive. The next start attaches up to 8 carriers as read-only
-  virtio disks (serials `gse-inbox-0`...), which QEMU opens as root before
-  it drops privileges; once the guest is up the service asks the agent to
-  import each (`Import`, agent version 5), and the agent copies the files
-  from the disk into the Inbox, checking the index and each path as it
-  would a put, syncs each file once, at its end, and tells the host how
-  far it got every 2 s from a thread of its own, so a write the guest's
-  disk holds for a minute does not look like an agent that went away. A
-  file is written under a name ending in `.gse-part` and takes its own
-  name once whole; one already there under that name with that size is
-  left as it is, so an import that was cut off goes on where it stopped
-  at the next start and makes no second copies. The agent's
-  port carries only that: its JSON lines move a few megabytes a second,
-  far too slow for games of tens of gigabytes, which the disk moves at
-  the speed of the disks. A carrier that did not fit waits for the start
-  after; files a service before carriers left as plain files below
-  `inbox-waiting/` go through the port. The agent shows the files arriving
-  on the guest's desktop (a
-  window with a bar, the file and the time left, from `/run/gse/incoming`
-  the agent writes) and a notification once they are in. A file that
-  cannot go in stays waiting for the next start while the others go; the
-  window then ends short of it, the notification says how many arrived,
-  and the sandbox's journal says why the rest stayed. A send copies at
-  the lowest best-effort I/O priority and nice 10, and waits for every
-  32 MiB it wrote to be on disk, so it never leaves gigabytes for the
-  kernel to flush at once; on btrfs such a flush stalls every program that
-  touches the disk. `CancelTransfer` stops a send at its next part: whole
-  files stay, the one under way goes. While a single-GPU environment runs, the service takes what is new
-  in its Outbox every 5 s, past the same checks as a take, into a spool of
-  the lines a take sends (`outbox-taken`); the app's Files panel lists and
-  takes it after the run like a live Outbox. While the environment is
-  stopped the panel lists both buffers, what waits to go in and what was
-  taken out, and removes any file from them or all at once
-  (`RemoveBuffered`): a file leaves a carrier's index and the space its
-  bytes took is punched out of the carrier, a carrier left empty goes, and
-  a taken file leaves the spool with its lines. The guest shows each round
-  (agent version 4): a window with a bar while files leave, then a
-  notification of what left for the host and what stays, with why. A
-  power-off from the guest's own menu waits up to a minute until the host
-  took or turned down every file of the Outbox: the agent puts a unit in
-  /run whose stop waits, so no image has to be rebuilt for it.
+- **The shared disk** (`gse_protocol::share`,
+  `crates/gse-service/src/share.rs`, `crates/gse-guest/src/share.rs`): every
+  environment has a disk of its own for files, `share.img` in its folder, a
+  sparse raw file of 512 GiB with an ext4 file system that takes on the
+  host what is written into it (about 40 MiB when new). Every start
+  attaches it (serial `gse-share`, `discard=unmap,detect-zeroes=unmap`, so
+  what the guest frees or zeroes goes back to the host). The agent mounts
+  it at `/run/gse/share` as it starts (`nosuid,nodev,discard`, and
+  `fstrim` once in the background), under the SELinux label a file has
+  that `guest` made in its home: `user_home_t` with `guest`'s own SELinux
+  user, read from the policy's `seusers`, since a confined user may only
+  create what carries its own. Its home folder carries the user of whoever
+  added the account, and a disk mounted under that one lets `guest` read
+  and not write. The agent then mounts the disk's folders `Inbox` and
+  `Outbox` over `~/Inbox` and `~/Outbox` of `guest`. Inside the sandbox it is a disk like any
+  other: `guest`'s programs read and write it directly, at its speed, with
+  no check and no copy in between. A folder of `guest`'s home that held
+  files stays beside the mount as `Inbox (home disk)`. The mount goes onto
+  the opened folder, not along a path, since `guest` owns its home and can
+  put a link there. An environment whose disk could not be made starts
+  without it and keeps both folders in `guest`'s home.
+- **The host reaches the disk only through the service, and only while
+  the environment is stopped**; while it runs the disk is the guest's alone
+  and files move through the agent (below). The host never mounts it: its
+  file system is written by the guest. The service works on the file with
+  e2fsprogs instead (`mke2fs`, `e2fsck`, `debugfs`), run as the
+  unprivileged `gse-scan` on a descriptor the service hands over, so a
+  file system made to break them breaks a process that reaches nothing
+  else. Each piece of work begins with `e2fsck -p`, which replays the
+  journal a stopped guest left. One piece of work at a time holds a
+  sandbox's disk, and the sandbox does not start meanwhile.
+  - *Sent in* while stopped, files are in the Inbox when the send ends.
+    `debugfs` makes the folders and files and allocates every block;
+    the service then writes the bytes straight into those blocks, since
+    `debugfs` itself writes four kilobytes at a time, about a seventh of
+    the disk's speed. libext2fs marks blocks allocated without writing as
+    unwritten, so the service clears that mark in the file's extents
+    itself: two bytes of an extent, which needs a file system without
+    metadata checksums. The disk is made so, and a send refuses a disk
+    the guest changed to have them. A file or folder sent under a name
+    the Inbox has gets a number. The files are root's on the disk, as the
+    host does not know the guest's accounts; the agent hands what belongs
+    to root in the Inbox to `guest` at each start, entry by entry from
+    opened folders. A send copies at the lowest best-effort I/O priority
+    and nice 10 and waits for every 32 MiB it wrote to be on disk, so it
+    never leaves gigabytes for the kernel to flush at once.
+    `CancelTransfer` stops it at its next part: whole files stay, the one
+    under way and the ones after it go.
+  - *Listed*, the Inbox and the Outbox are read with `ls -p`, folder by
+    folder, up to 10 000 files, 10 000 folders and 16 levels; a name no
+    path could hold is left out. The service keeps the listing until the
+    disk's file changes.
+  - *Taken out*, each Outbox file is read with `debugfs cat` into the
+    same checks as a take from a running sandbox (below).
+  - *Removed* (`RemoveFiles`), files go from either folder with the
+    folders that leaves empty; the space returns to the host at the
+    sandbox's next start, with its `fstrim`.
+  - Measured on the development PC (SATA SSD, btrfs): 4 GiB sent in in
+    10.5 s; a file of 700 MiB written by the host and read back through
+    a guest's kernel, and a file written by a guest and read back by the
+    host, carry the same SHA-256; so do the five volumes of a split
+    archive, which then unpack as one into the files they were made
+    from. In a sandbox on the 3070, Ark as `guest` unpacked those volumes
+    in the Inbox into files of the sizes they were made from.
+- **Stopping keeps what the guest wrote**: the service stops an
+  environment by killing QEMU, and a file `guest` just saved may still be
+  in the guest's memory. Before a stop from the app or the leave keys
+  the service asks the agent to write the shared disk out (`Sync`, agent
+  version 6) and gives it 5 s; an agent that is busy, slow or gone is not
+  waited for. A power-off from the guest's own menu unmounts the disk.
+- A **reset** removes the shared disk with everything else the sandbox
+  wrote; the next start, or the first send, makes a new one.
 - **The host always initiates**; the agent only answers. The protocol is
   JSON lines (`gse_protocol::agent`): every call carries an id its answers
   repeat, lines are capped, a file travels in base64 chunks of 32 KiB with
@@ -724,10 +747,9 @@ version. A preset installs it as an `appimage` entry.
   into a running environment take this way: the agent syncs what it
   writes every 32 MiB, so the sync before its answer to the file's end
   stays short, and the host waits up to two minutes for that answer
-  rather than the 20 s it gives any other. The
-  host speaks to agents from version 1 on; `Incoming`, which announces the
-  files kept for a start, goes only to version 2 and later, so
-  environments made from an older image keep working without the window.
+  rather than the 20 s it gives any other. The port moves a few megabytes
+  a second; what is large goes in while the sandbox is stopped. The
+  host speaks to agents from version 1 on.
 - The agent runs as **root** (`gse-agent.service`), since the port's device
   node belongs to root: a program of `guest` cannot open it and pose as the
   agent. It lists the processes of `guest` by the unit that started them
@@ -738,7 +760,8 @@ version. A preset installs it as an `appimage` entry.
   starts every menu entry. It asks one to quit or kills it (through a
   pidfd, after checking its owner), or kills a program with everything it
   started (through its cgroup).
-- Files go into `~/Inbox` and come out of `~/Outbox` of `guest`. `guest` owns
+- Through the agent, files go into `~/Inbox` and come out of `~/Outbox` of
+  `guest`, which the agent reaches on the shared disk. `guest` owns
   both folders and can swap anything in them at any moment, so every path
   below them is opened with `openat2` refusing symbolic links and leaving
   the folder, new files and folders are handed to `guest`, an existing name
@@ -752,16 +775,15 @@ version. A preset installs it as an `appimage` entry.
   they are, a folder with what it holds. They are not packed into an
   archive: unpacking one would be the agent's work, as root, on data from
   outside.
-- Outbound: the Outbox comes out file by file past the checks below. The
-  service hands a file to the app only once its start passed, and the app,
-  as the user, puts what came whole into one zip archive in the received
-  files folder (`~/GSE` unless app settings name another). The host never
-  mounts an environment's filesystem.
+- Outbound: the Outbox comes out file by file past the checks below, read
+  through the agent while the sandbox runs and from the shared disk while
+  it is stopped. The service hands a file to the app only once its start
+  passed, and the app, as the user, puts what came whole into one zip
+  archive in the received files folder (`~/GSE` unless app settings name
+  another). The host never mounts an environment's filesystem.
 - The host treats every byte from the agent as hostile, since malware can
   replace the agent in the overlay. Still to come: receiving in a separate
-  process under bubblewrap and seccomp, per-game allowlists, and
-  an extractor VM (no network, no GPU, the disk read-only) that empties the
-  Outbox of an environment that was stopped in an emergency.
+  process under bubblewrap and seccomp, and per-game allowlists.
 
 ### Checks on outbound files
 
@@ -795,7 +817,7 @@ folder must not ride into the next environment or onto the host.
    signature certificates through `CVD_CERTS_DIR`: libclamav checks every
    database it loads against them, freshclam's test of a new one too, and
    by itself looks in `/usr/local/etc/certs`. The last run's output stays readable
-   in `/var/lib/gse/clamav/runs` for the app's diagnostics. A take fails, and a spool waits,
+   in `/var/lib/gse/clamav/runs` for the app's diagnostics. A take fails
    while there is no engine or its signatures are older than a week, so
    nothing leaves unscanned. The updates run in the background with no one
    asking; About and updates shows the engine and the age of its
@@ -827,7 +849,7 @@ the app shows what passed and what was refused and why.
      - installs the Fedora packages the service runs when they are missing
        (`qemu-system-x86-core`, `qemu-img`, `qemu-audio-pa`,
        `qemu-device-usb-host`, `edk2-ovmf`, `passt`, `passt-selinux`,
-       `nftables`): with dnf, or layered live
+       `nftables`, `e2fsprogs`): with dnf, or layered live
        with `rpm-ostree install --apply-live` on Fedora Atomic systems,
        which ask for a restart when that fails. Elsewhere it names what
        to install. A package can go missing later, as when an rpm-ostree
@@ -972,13 +994,16 @@ one. One window:
   process's memory and CPU time, refreshed every few seconds, with a
   search. A process can be asked to quit or killed, and a program killed
   with everything it started.
-- **Files**, while it runs, is a panel at the right: "Take N files out"
+- **Files** is a tab of a stopped sandbox and, while it runs, a panel at
+  the right, and does the same in both: "Take N files out"
   puts what of the Outbox passes the checks into a zip archive in the
   received files folder, and the panel names each sandbox's last archive
   with a way to its folder. The list marks the files whose name keeps them
   inside and N leaves them out; the checks of how a file starts show only
   in the take. "Choose files", "Choose a folder" or files dropped on the
-  panel go into the Inbox (see "Guest agent and file bridge"). A send or a
+  panel go into the Inbox (see "Guest agent and file bridge"). While the
+  sandbox is stopped both lists come from its shared disk, and each file
+  has a button that removes it, with one for all of them. A send or a
   take under way shows how many bytes of how many went, the time left and a
   bar (a send from the service's `Sending` reports every quarter second, a
   take from the chunks it receives against the Outbox's listed sizes), with

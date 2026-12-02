@@ -51,6 +51,7 @@ const HOST_COMMANDS: [(&str, &[&str]); 22] = [
             "passt",
             "passt-selinux",
             "nftables",
+            "e2fsprogs",
             "kernel",
         ],
     ),
